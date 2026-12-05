@@ -1,6 +1,7 @@
 package com.Swapnanil.projects.airBnbApp.entity;
 
 import com.Swapnanil.projects.airBnbApp.entity.enums.BookingStatus;
+import com.Swapnanil.projects.airBnbApp.entity.enums.RefundStatus;
 import jakarta.persistence.*;
 import lombok.*;
 import org.hibernate.annotations.CreationTimestamp;
@@ -67,5 +68,13 @@ public class Booking {
 
     @Column(unique = true)
     private String paymentSessionId;
+
+    @Column
+    private String stripeRefundId;
+
+    @Builder.Default
+    @Enumerated(EnumType.STRING)
+    @Column
+    private RefundStatus refundStatus = RefundStatus.NOT_REQUESTED;
 
 }
