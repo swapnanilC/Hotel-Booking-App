@@ -5,6 +5,7 @@ public enum BookingStatus {
     GUESTS_ADDED,
     PAYMENTS_PENDING,
     CONFIRMED,
+    CANCELLATION_PENDING,
     CANCELLED,
     EXPIRED
 }
