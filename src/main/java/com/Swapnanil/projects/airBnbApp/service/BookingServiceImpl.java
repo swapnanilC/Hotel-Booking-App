@@ -4,6 +4,7 @@ import com.Swapnanil.projects.airBnbApp.dto.BookingDto;
 import com.Swapnanil.projects.airBnbApp.dto.BookingRequest;
 import com.Swapnanil.projects.airBnbApp.dto.HotelReportDto;
 import com.Swapnanil.projects.airBnbApp.entity.*;
+import com.Swapnanil.projects.airBnbApp.entity.enums.RefundStatus;
 import com.Swapnanil.projects.airBnbApp.repository.*;
 import com.Swapnanil.projects.airBnbApp.entity.enums.BookingStatus;
 import com.Swapnanil.projects.airBnbApp.exception.ResourceNotFoundException;
@@ -14,6 +15,7 @@ import com.stripe.exception.StripeException;
 import com.stripe.model.Event;
 import com.stripe.model.Refund;
 import com.stripe.model.checkout.Session;
+import com.stripe.net.RequestOptions;
 import com.stripe.param.RefundCreateParams;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -48,6 +50,7 @@ public class BookingServiceImpl implements BookingService{
     private final InventoryRepository inventoryRepository;
     private final CheckoutService checkoutService;
     private final PricingService pricingService;
+    private final BookingCancellationService bookingCancellationService;
 
     @Value("${frontend.url}")
     private String frontendUrl;
@@ -153,12 +156,16 @@ public class BookingServiceImpl implements BookingService{
         return sessionUrl;
     }
 
+
+
+
     @Override
     @Transactional
     public void capturePayment(Event event) {
 
         log.info("Received Stripe event type: {}", event.getType());
 
+        // 1. Existing payment confirmation flow
         if ("checkout.session.completed".equals(event.getType())) {
 
             String sessionId = JsonParser
@@ -174,6 +181,17 @@ public class BookingServiceImpl implements BookingService{
                     .orElseThrow(() -> new ResourceNotFoundException(
                             "Booking not found for session ID: " + sessionId
                     ));
+
+            // Do not allow a late checkout event to undo cancellation
+            if (booking.getBookingStatus() == BookingStatus.CANCELLATION_PENDING
+                    || booking.getBookingStatus() == BookingStatus.CANCELLED) {
+
+                log.warn(
+                        "Ignoring checkout completion for booking in cancellation state. Booking ID: {}",
+                        booking.getId()
+                );
+                return;
+            }
 
             booking.setBookingStatus(BookingStatus.CONFIRMED);
             bookingRepository.save(booking);
@@ -197,48 +215,250 @@ public class BookingServiceImpl implements BookingService{
                     booking.getId()
             );
 
+            // 2. Stripe refund status events
+        } else if (
+                "refund.updated".equals(event.getType())
+                        || "refund.failed".equals(event.getType())
+        ) {
+
+            String refundJson = event.getDataObjectDeserializer()
+                    .getRawJson();
+
+            var refundObject = JsonParser.parseString(refundJson)
+                    .getAsJsonObject();
+
+            String refundId = refundObject.get("id").getAsString();
+            String stripeStatus = refundObject.get("status").getAsString();
+
+            log.info(
+                    "Stripe refund ID: {}, status: {}",
+                    refundId,
+                    stripeStatus
+            );
+
+            // Read the PaymentIntent ID from the Stripe refund object
+            String paymentIntentId = null;
+
+            if (refundObject.has("payment_intent")
+                    && !refundObject.get("payment_intent").isJsonNull()) {
+
+                paymentIntentId = refundObject
+                        .get("payment_intent")
+                        .getAsString();
+            }
+
+            // First, try to find the booking using the saved refund ID
+            Booking booking = bookingRepository
+                    .findByStripeRefundId(refundId)
+                    .orElse(null);
+
+            // If the refund ID wasn't saved yet, use the PaymentIntent ID
+            if (booking == null && paymentIntentId != null) {
+
+                booking = bookingRepository
+                        .findByStripePaymentIntentId(paymentIntentId)
+                        .orElse(null);
+            }
+
+            if (booking == null) {
+                throw new IllegalStateException(
+                        "Booking not found for refund ID: " + refundId
+                                + " or PaymentIntent ID: " + paymentIntentId
+                );
+            }
+
+            RefundStatus refundStatus;
+
+            if ("succeeded".equals(stripeStatus)) {
+                refundStatus = RefundStatus.SUCCEEDED;
+
+            } else if ("failed".equals(stripeStatus)
+                    || "canceled".equals(stripeStatus)) {
+
+                refundStatus = RefundStatus.FAILED;
+
+            } else {
+                refundStatus = RefundStatus.PENDING;
+            }
+
+            // Ignore duplicate successful events after cancellation
+            if (booking.getBookingStatus() == BookingStatus.CANCELLED
+                    && refundStatus == RefundStatus.SUCCEEDED) {
+
+                log.info(
+                        "Booking already cancelled. Booking ID: {}",
+                        booking.getId()
+                );
+                return;
+            }
+
+            // Do not let an outdated event downgrade a successful refund
+            if (booking.getRefundStatus() == RefundStatus.SUCCEEDED
+                    && refundStatus != RefundStatus.SUCCEEDED) {
+
+                log.info(
+                        "Ignoring outdated refund event for Booking ID: {}",
+                        booking.getId()
+                );
+                return;
+            }
+
+            // Save Stripe's latest refund status
+            bookingCancellationService.recordRefundResult(
+                    booking.getId(),
+                    refundId,
+                    refundStatus
+            );
+
+            // Finalize cancellation only after refund succeeds
+            if (refundStatus == RefundStatus.SUCCEEDED) {
+                bookingCancellationService.finalizeCancellation(
+                        booking.getId()
+                );
+            }
+
+            log.info(
+                    "Processed refund event for Booking ID: {}, refund status: {}",
+                    booking.getId(),
+                    refundStatus
+            );
+
         } else {
             log.warn("Unhandled event type: {}", event.getType());
         }
     }
 
+
+
+
+
+
+
     @Override
-    @Transactional
     public void cancelBooking(Long bookingId) {
-        Booking booking = bookingRepository.findById(bookingId).orElseThrow(
-                () -> new ResourceNotFoundException("Booking not found with id: "+bookingId)
-        );
+
         User user = getCurrentUser();
-        if (!user.equals(booking.getUser())) {
-            throw new UnAuthorisedException("Booking does not belong to this user with id: "+user.getId());
+
+        int attempt = bookingCancellationService
+                .startCancellation(bookingId, user);
+
+        Booking booking = bookingRepository.findById(bookingId)
+                .orElseThrow(() ->
+                        new ResourceNotFoundException(
+                                "Booking not found with id: " + bookingId
+                        )
+                );
+
+        // If already cancelled, do nothing.
+        if (booking.getBookingStatus() == BookingStatus.CANCELLED) {
+            return;
         }
 
-        if(booking.getBookingStatus() != BookingStatus.CONFIRMED) {
-            throw new IllegalStateException("Only confirmed bookings can be cancelled");
+        // If refund already succeeded, finish cancellation.
+        // Do not request another refund.
+        if (booking.getRefundStatus() == RefundStatus.SUCCEEDED) {
+            bookingCancellationService.finalizeCancellation(bookingId);
+            return;
         }
-
-        booking.setBookingStatus(BookingStatus.CANCELLED);
-        bookingRepository.save(booking);
-
-        inventoryRepository.findAndLockReservedInventory(booking.getRoom().getId(), booking.getCheckInDate(),
-                booking.getCheckOutDate(), booking.getRoomsCount());
-
-        inventoryRepository.cancelBooking(booking.getRoom().getId(), booking.getCheckInDate(),
-                booking.getCheckOutDate(), booking.getRoomsCount());
-
-        // handle the refund
 
         try {
-            Session session = Session.retrieve(booking.getPaymentSessionId());
-            RefundCreateParams refundParams = RefundCreateParams.builder()
-                    .setPaymentIntent(session.getPaymentIntent())
-                    .build();
 
-            Refund.create(refundParams);
+            String paymentIntentId =
+                    booking.getStripePaymentIntentId();
+
+            // Retrieve PaymentIntent from Checkout Session
+            // only if it has not already been saved.
+            if (paymentIntentId == null || paymentIntentId.isBlank()) {
+
+                if (booking.getPaymentSessionId() == null
+                        || booking.getPaymentSessionId().isBlank()) {
+                    throw new RuntimeException(
+                            "Checkout Session ID is missing"
+                    );
+                }
+
+                Session session = Session.retrieve(
+                        booking.getPaymentSessionId()
+                );
+
+                paymentIntentId = session.getPaymentIntent();
+
+                if (paymentIntentId == null
+                        || paymentIntentId.isBlank()) {
+                    throw new RuntimeException(
+                            "PaymentIntent is not available"
+                    );
+                }
+
+                bookingCancellationService.recordPaymentIntent(
+                        bookingId,
+                        paymentIntentId
+                );
+            }
+
+            RefundCreateParams refundParams =
+                    RefundCreateParams.builder()
+                            .setPaymentIntent(paymentIntentId)
+                            .putMetadata(
+                                    "bookingId",
+                                    bookingId.toString()
+                            )
+                            .putMetadata(
+                                    "refundAttempt",
+                                    String.valueOf(attempt)
+                            )
+                            .build();
+
+            RequestOptions requestOptions =
+                    RequestOptions.builder()
+                            .setIdempotencyKey(
+                                    "booking-refund-" + bookingId
+                                            + "-attempt-" + attempt
+                            )
+                            .build();
+
+            Refund refund = Refund.create(
+                    refundParams,
+                    requestOptions
+            );
+
+            RefundStatus refundStatus;
+
+            if ("succeeded".equals(refund.getStatus())) {
+                refundStatus = RefundStatus.SUCCEEDED;
+            } else if ("failed".equals(refund.getStatus())
+                    || "canceled".equals(refund.getStatus())) {
+                refundStatus = RefundStatus.FAILED;
+            } else {
+                refundStatus = RefundStatus.PENDING;
+            }
+
+            bookingCancellationService.recordRefundResult(
+                    bookingId,
+                    refund.getId(),
+                    refundStatus,
+                    attempt
+            );
+
+            if (refundStatus == RefundStatus.SUCCEEDED) {
+                bookingCancellationService.finalizeCancellation(
+                        bookingId
+                );
+            }
+
         } catch (StripeException e) {
-            throw new RuntimeException(e);
+
+            // Keep refund status PENDING.
+            // Retrying uses the same idempotency key.
+            throw new RuntimeException(
+                    "Refund result is uncertain. Please retry cancellation.",
+                    e
+            );
         }
     }
+
+
+
 
     @Override
     public BookingStatus getBookingStatus(Long bookingId) {

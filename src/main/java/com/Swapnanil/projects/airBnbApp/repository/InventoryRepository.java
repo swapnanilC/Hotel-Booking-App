@@ -101,19 +101,37 @@ public interface InventoryRepository extends JpaRepository<Inventory, Long> {
                         @Param("endDate") LocalDate endDate,
                         @Param("numberOfRooms") int numberOfRooms);
 
+
     @Modifying
     @Query("""
-                UPDATE Inventory i
-                SET i.bookedCount = i.bookedCount - :numberOfRooms
-                WHERE i.room.id = :roomId
-                  AND i.date BETWEEN :startDate AND :endDate
-                  AND (i.totalCount - i.bookedCount) >= :numberOfRooms
-                  AND i.closed = false
-            """)
-    void cancelBooking(@Param("roomId") Long roomId,
-                       @Param("startDate") LocalDate startDate,
-                       @Param("endDate") LocalDate endDate,
-                       @Param("numberOfRooms") int numberOfRooms);
+        UPDATE Inventory i
+        SET i.bookedCount = i.bookedCount - :numberOfRooms
+        WHERE i.room.id = :roomId
+          AND i.date BETWEEN :startDate AND :endDate
+          AND i.bookedCount >= :numberOfRooms
+        """)
+    int cancelBooking(
+            @Param("roomId") Long roomId,
+            @Param("startDate") LocalDate startDate,
+            @Param("endDate") LocalDate endDate,
+            @Param("numberOfRooms") int numberOfRooms
+    );
+
+
+    @Query("""
+        SELECT i
+        FROM Inventory i
+        WHERE i.room.id = :roomId
+          AND i.date BETWEEN :startDate AND :endDate
+        """)
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    List<Inventory> findAndLockInventoryForCancellation(
+            @Param("roomId") Long roomId,
+            @Param("startDate") LocalDate startDate,
+            @Param("endDate") LocalDate endDate
+    );
+
+
 
     List<Inventory> findByHotelAndDateBetween(Hotel hotel, LocalDate startDate, LocalDate endDate);
 

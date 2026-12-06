@@ -72,9 +72,20 @@ public class Booking {
     @Column
     private String stripeRefundId;
 
+
+    @Column(unique = true)
+    private String stripePaymentIntentId;
+
+
     @Builder.Default
     @Enumerated(EnumType.STRING)
     @Column
     private RefundStatus refundStatus = RefundStatus.NOT_REQUESTED;
+
+
+    @Builder.Default
+    @Column(nullable = false)
+    private Integer refundAttempt = 0;
+
 
 }
