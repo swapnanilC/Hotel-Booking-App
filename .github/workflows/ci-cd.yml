@@ -1,0 +1,72 @@
+name: Hotel Backend CI/CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hotel-backend-main
+  cancel-in-progress: false
+
+jobs:
+  build-test-publish:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: airBnb
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v6
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Build and test application
+        env:
+          DB_URL: jdbc:postgresql://localhost:5432/airBnb
+          DB_USERNAME: postgres
+          DB_PASSWORD: ci_password
+          JWT_SECRET: ci-test-secret-key-at-least-32-characters
+          STRIPE_SECRET_KEY: sk_test_dummy
+          STRIPE_WEBHOOK_SECRET: whsec_dummy
+        run: mvn -B clean verify
+
+      - name: Login to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          echo "$DOCKERHUB_TOKEN" | docker login \
+            -u "$DOCKERHUB_USERNAME" --password-stdin
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            -t swapnanilchakraborty/hotel-backend-system:latest \
+            -t swapnanilchakraborty/hotel-backend-system:${{ github.sha }} .
+
+      - name: Push Docker images
+        run: |
+          docker push swapnanilchakraborty/hotel-backend-system:${{ github.sha }}
+          docker push swapnanilchakraborty/hotel-backend-system:latest
